@@ -526,7 +526,7 @@
       "failed": "Zatrzymano przy próbie {{tryNumber}} z {{totalTries}}",
       "upForRetry": "Ponawianie po próbie {{tryNumber}} z {{totalTries}}"
     },
-    "trigger": "Wyzwalacz",
+    "trigger": "Powód uruchomienia",
     "triggerer": {
       "assigned": "Przypisany wyzwalacz",
       "class": "Klasa wyzwalacza",
