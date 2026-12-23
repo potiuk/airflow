@@ -203,7 +203,7 @@ the run itself, so the frequent crons still leave an empty run in every enabled 
 | Event is `push` and repository is not `apache/airflow` | run | `fork_push` |
 | Event is `push` to `apache/airflow` and the branch matches the pre-existing push patterns (`v*-test`, `providers-*/v*`, `chart/v*x-test`, `airflow-ctl/v*-test`) | run | `canonical_branch` |
 | Event is `push` to `apache/airflow`, any other branch | skip | `adhoc_branch` |
-| Pull request carries `use project ci` | run | `label_project_ci` |
+| Pull request carries `use project ci`, applied by an authorized actor ([Override labels](#override-labels)) | run | `label_project_ci` |
 | Pull request head repository is `apache/airflow` | run | `head_is_upstream` |
 | Pull request carries `use fork ci` | skip | `label_fork_ci` |
 | Author login is in `[pilot]` and the pull request was created, or its `ci-amd.yml` run was created, at or after that login's join instant | skip | `pilot` |
@@ -259,6 +259,11 @@ Consequences for the other components:
   rather than from the event payload. A committer adding `use project ci` authorizes
   the monitor to approve a held original run or rerun its original gate-only run;
   contributors no longer need to close and reopen the pull request for this purpose.
+- When `use project ci` is present, the gate job also reads who applied it last and, unless
+  that is the pull request's trusted author, their permission (up to two more read-only
+  calls), and ignores a label the monitor would remove. The monitor removes such a label only
+  on its next run, so without this a push in between would start project CI on the label
+  alone. When either read fails, the gate job fails rather than decide without it.
 - Discovery in the reconciler also picks up open pull requests carrying `use fork ci`
   without `fork ci required`, regardless of `enabled`.
 - A pull request carrying both `fork ci required` and `use project ci` is *released*: the

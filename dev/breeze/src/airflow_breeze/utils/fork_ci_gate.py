@@ -37,12 +37,13 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 APACHE_REPO = "apache/airflow"
 
@@ -103,6 +104,7 @@ CANONICAL_PUSH_BRANCH_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 )
 
 TRUSTED_ASSOCIATIONS = frozenset({"MEMBER", "OWNER", "COLLABORATOR"})
+PROJECT_CI_LABEL_PERMISSIONS = frozenset({"write", "maintain", "admin"})
 
 
 class Reason(str, Enum):
@@ -242,6 +244,30 @@ class RunTimeUnavailableError(RuntimeError):
     """The creation time of the gate's own workflow run could not be read."""
 
 
+class LabelAuthorizationUnavailableError(RuntimeError):
+    """Who applied `use project ci`, or their permission, could not be read."""
+
+
+def is_project_ci_label_authorized(
+    actor: str,
+    *,
+    author_login: str,
+    author_association: str,
+    get_permission: Callable[[str], str | None],
+) -> bool:
+    """
+    Whether `use project ci` applied by ``actor`` authorizes project CI.
+
+    The actor needs write permission or higher, unless they are the pull request's own author with a
+    trusted association: such an author's pull request runs project CI unless they opted it into fork
+    CI themselves (`[pilot]` or `use fork ci`), so the label only undoes their own opt-in.
+    ``get_permission`` is called only when the permission decides.
+    """
+    if actor.lower() == author_login.lower() and author_association in TRUSTED_ASSOCIATIONS:
+        return True
+    return get_permission(actor) in PROJECT_CI_LABEL_PERMISSIONS
+
+
 def _is_canonical_branch(ref: str) -> bool:
     branch = ref.removeprefix("refs/heads/")
     return any(pattern.match(branch) for pattern in CANONICAL_PUSH_BRANCH_PATTERNS)
@@ -316,6 +342,63 @@ def fetch_pull_request_labels(repository: str, number: str) -> tuple[str, ...] |
     return tuple(labels)
 
 
+def fetch_project_ci_label_actor(repository: str, number: str) -> str | None:
+    """
+    The actor of the latest `use project ci` label event, or None when that event removed the label.
+
+    The gate reads this itself because the monitor removes an unauthorized label only on its next
+    run, and a push before then would otherwise start project CI on the label alone.
+    """
+    output = _run_gh(
+        "api",
+        "--paginate",
+        f"repos/{repository}/issues/{number}/events?per_page=100",
+        "--jq",
+        '.[] | select((.event == "labeled" or .event == "unlabeled") '
+        f'and .label.name == "{LABEL_USE_PROJECT_CI}") | @json',
+    )
+    if output is None:
+        raise LabelAuthorizationUnavailableError(f"Could not read the label events of pull request #{number}")
+    try:
+        events = [json.loads(line) for line in output.splitlines() if line.strip()]
+        if not events:
+            return None
+        latest = max(events, key=lambda event: (event["created_at"], event["id"]))
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        raise LabelAuthorizationUnavailableError(
+            f"Unexpected label events of pull request #{number}: {e}"
+        ) from e
+    if latest["event"] != "labeled":
+        return None
+    return (latest.get("actor") or {}).get("login") or None
+
+
+def fetch_permission(repository: str, login: str) -> str:
+    """The repository permission of ``login``; ``none`` when GitHub does not know them."""
+    try:
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"repos/{repository}/collaborators/{quote(login, safe='')}/permission",
+                "--jq",
+                ".permission",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as e:
+        raise LabelAuthorizationUnavailableError(f"Could not run gh: {e}") from e
+    if result.returncode != 0:
+        if "HTTP 404" in result.stderr:
+            return "none"
+        raise LabelAuthorizationUnavailableError(
+            f"Could not read the permission of {login}: {result.stderr.strip()}"
+        )
+    return result.stdout.strip()
+
+
 def fetch_run_created_at(repository: str, run_id: str) -> datetime | None:
     """The creation time of a workflow run, which stays the same across its re-runs."""
     output = _run_gh("api", f"repos/{repository}/actions/runs/{run_id}", "--jq", ".created_at")
@@ -349,6 +432,16 @@ def evaluate_from_env(env: Mapping[str, str]) -> Decision:
                 f"Could not read the labels of pull request #{env.get('PR_NUMBER', '')}; re-run the job"
             )
         labels = fetched
+        if LABEL_USE_PROJECT_CI in labels:
+            actor = fetch_project_ci_label_actor(repository, env.get("PR_NUMBER", ""))
+            if actor is None or not is_project_ci_label_authorized(
+                actor,
+                author_login=env.get("PR_AUTHOR", ""),
+                author_association=env.get("PR_AUTHOR_ASSOCIATION", ""),
+                get_permission=lambda login: fetch_permission(repository, login),
+            ):
+                print(f"Ignoring `{LABEL_USE_PROJECT_CI}`: its latest actor does not authorize project CI")
+                labels = tuple(label for label in labels if label != LABEL_USE_PROJECT_CI)
     config = load_config(Path(env.get("GATE_CONFIG", ".github/fork-ci-gate.toml")))
     created_at = parse_github_datetime(env.get("PR_CREATED_AT", ""))
     ci_run_at = None
@@ -377,7 +470,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
     try:
         decision = evaluate_from_env(env)
-    except (LabelsUnavailableError, RunTimeUnavailableError) as e:
+    except (LabelsUnavailableError, RunTimeUnavailableError, LabelAuthorizationUnavailableError) as e:
         print(e, file=sys.stderr)
         return 1
     project_ci = "true" if decision.run else "false"

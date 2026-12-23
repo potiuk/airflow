@@ -51,10 +51,10 @@ from airflow_breeze.utils.fork_ci_gate import (
     LABEL_USE_FORK_CI,
     LABEL_USE_PROJECT_CI,
     TAMPER_CHECKED_REASONS,
-    TRUSTED_ASSOCIATIONS,
     GateConfig,
     GateEvent,
     decide,
+    is_project_ci_label_authorized,
     parse_config,
     parse_github_datetime,
 )
@@ -1700,14 +1700,7 @@ def project_ci_authorized_at(
     author_login: str,
     author_association: str,
 ) -> datetime | None:
-    """
-    Return the latest authorized project CI label application time.
-
-    The label is authorized when its latest actor has write permission or higher, or is the pull
-    request's own author with a trusted association: such an author's pull request runs project CI
-    unless they opted it into fork CI themselves (`[pilot]` or `use fork ci`), so the label only
-    undoes their own opt-in.
-    """
+    """Return the latest authorized project CI label application time, by the gate's rule."""
     events = client.rest_get(
         f"repos/{repo}/issues/{pr_number}/events?per_page=100",
         paginate=True,
@@ -1732,21 +1725,20 @@ def project_ci_authorized_at(
     if not actor:
         return None
 
-    if actor.lower() == author_login.lower() and author_association in TRUSTED_ASSOCIATIONS:
-        return _parse_label_time(latest)
-    try:
-        permission = client.rest_get(f"repos/{repo}/collaborators/{quote(actor, safe='')}/permission")
-    except GitHubError as error:
-        if error.http_status == 404:
-            return None
-        raise
-    if permission.get("permission") not in ("write", "maintain", "admin"):
+    def get_permission(login: str) -> str | None:
+        try:
+            permission = client.rest_get(f"repos/{repo}/collaborators/{quote(login, safe='')}/permission")
+        except GitHubError as error:
+            if error.http_status == 404:
+                return None
+            raise
+        return permission.get("permission")
+
+    if not is_project_ci_label_authorized(
+        actor, author_login=author_login, author_association=author_association, get_permission=get_permission
+    ):
         return None
-    return _parse_label_time(latest)
-
-
-def _parse_label_time(event: dict[str, Any]) -> datetime:
-    authorized_at = parse_github_datetime(event["created_at"])
+    authorized_at = parse_github_datetime(latest["created_at"])
     if authorized_at is None:
         raise ValueError("Invalid project CI label timestamp")
     return authorized_at

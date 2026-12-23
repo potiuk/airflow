@@ -16,6 +16,7 @@
 # under the License.
 from __future__ import annotations
 
+import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -407,20 +408,135 @@ def _outputs(env: dict[str, str]) -> list[str]:
 
 
 @mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
+def test_main_pull_request(mock_run, gate_env):
+    mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="[]\n", stderr="")
+
+    assert main(gate_env) == 0
+
+    assert _outputs(gate_env) == ["project-ci=false", "reason=external"]
+    assert mock_run.call_args_list[0].args[0][:3] == ["gh", "api", "repos/apache/airflow/pulls/1"]
+
+
+def _label_event(event_id: int, event: str, actor: str | None, created_at: str) -> str:
+    return json.dumps(
+        {
+            "id": event_id,
+            "event": event,
+            "created_at": created_at,
+            "actor": {"login": actor} if actor else None,
+            "label": {"name": "use project ci"},
+        }
+    )
+
+
+def _labelled_gh(
+    events: list[str] | subprocess.CompletedProcess,
+    permission: subprocess.CompletedProcess | None = None,
+):
+    """Answer the gate's `gh` calls for a pull request labelled `use project ci`."""
+
+    def run_gh(args, **kwargs):
+        path = args[2] if args[2] != "--paginate" else args[3]
+        if path == "repos/apache/airflow/pulls/1":
+            return subprocess.CompletedProcess([], 0, stdout='["use project ci"]\n', stderr="")
+        if path.startswith("repos/apache/airflow/issues/1/events"):
+            if isinstance(events, subprocess.CompletedProcess):
+                return events
+            return subprocess.CompletedProcess([], 0, stdout="".join(f"{e}\n" for e in events), stderr="")
+        assert path.startswith("repos/apache/airflow/collaborators/")
+        assert permission is not None, "the permission must not be read"
+        return permission
+
+    return run_gh
+
+
+def _permission(value: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], 0, stdout=f"{value}\n", stderr="")
+
+
+@mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
 @pytest.mark.parametrize(
-    ("stdout", "expected"),
+    ("permission", "expected"),
     [
-        pytest.param("[]\n", ["project-ci=false", "reason=external"], id="external"),
-        pytest.param('["use project ci"]\n', ["project-ci=true", "reason=label_project_ci"], id="labelled"),
+        pytest.param(_permission("write"), ["project-ci=true", "reason=label_project_ci"], id="committer"),
+        pytest.param(_permission("admin"), ["project-ci=true", "reason=label_project_ci"], id="admin"),
+        pytest.param(_permission("read"), ["project-ci=false", "reason=external"], id="triager"),
+        pytest.param(
+            subprocess.CompletedProcess([], 1, stdout="", stderr="gh: Not Found (HTTP 404)"),
+            ["project-ci=false", "reason=external"],
+            id="unknown-user",
+        ),
     ],
 )
-def test_main_pull_request(mock_run, gate_env, stdout, expected):
-    mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+def test_main_checks_who_applied_use_project_ci(mock_run, gate_env, permission, expected):
+    mock_run.side_effect = _labelled_gh(
+        [_label_event(1, "labeled", "label-actor", "2026-12-07T10:00:00Z")], permission
+    )
 
     assert main(gate_env) == 0
 
     assert _outputs(gate_env) == expected
-    assert mock_run.call_args_list[0].args[0][:3] == ["gh", "api", "repos/apache/airflow/pulls/1"]
+    assert (
+        mock_run.call_args_list[-1].args[0][2] == "repos/apache/airflow/collaborators/label-actor/permission"
+    )
+
+
+@mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
+@pytest.mark.parametrize(
+    ("association", "expected"),
+    [
+        pytest.param("COLLABORATOR", ["project-ci=true", "reason=label_project_ci"], id="trusted-author"),
+        pytest.param("CONTRIBUTOR", ["project-ci=false", "reason=pilot"], id="external-author"),
+    ],
+)
+def test_main_accepts_use_project_ci_from_a_trusted_author_on_their_own_pull_request(
+    mock_run, gate_env, association, expected
+):
+    Path(gate_env["GATE_CONFIG"]).write_text(PILOT_CONFIG)
+    gate_env.update(PR_AUTHOR="pilot-user", PR_AUTHOR_ASSOCIATION=association)
+    mock_run.side_effect = _labelled_gh(
+        [_label_event(1, "labeled", "Pilot-User", "2026-12-07T10:00:00Z")],
+        _permission("read") if association == "CONTRIBUTOR" else None,
+    )
+
+    assert main(gate_env) == 0
+
+    assert _outputs(gate_env) == expected
+
+
+@mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
+def test_main_ignores_use_project_ci_whose_latest_event_removed_it(mock_run, gate_env):
+    mock_run.side_effect = _labelled_gh(
+        [
+            _label_event(2, "unlabeled", "label-actor", "2026-12-07T11:00:00Z"),
+            _label_event(1, "labeled", "label-actor", "2026-12-07T10:00:00Z"),
+        ]
+    )
+
+    assert main(gate_env) == 0
+
+    assert _outputs(gate_env) == ["project-ci=false", "reason=external"]
+
+
+@mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
+@pytest.mark.parametrize(
+    ("events", "permission"),
+    [
+        pytest.param(subprocess.CompletedProcess([], 1, stdout="", stderr="boom"), None, id="events-fail"),
+        pytest.param(["not json"], None, id="bad-events"),
+        pytest.param(
+            [_label_event(1, "labeled", "label-actor", "2026-12-07T10:00:00Z")],
+            subprocess.CompletedProcess([], 1, stdout="", stderr="gh: Forbidden (HTTP 403)"),
+            id="permission-fails",
+        ),
+    ],
+)
+def test_main_fails_when_the_use_project_ci_actor_cannot_be_checked(mock_run, gate_env, events, permission):
+    mock_run.side_effect = _labelled_gh(events, permission)
+
+    assert main(gate_env) == 1
+
+    assert not Path(gate_env["GITHUB_OUTPUT"]).exists()
 
 
 @mock.patch("airflow_breeze.utils.fork_ci_gate.subprocess.run", autospec=True)
