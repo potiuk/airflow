@@ -11,8 +11,8 @@ plugins:
   - magpie-release-management
 
 reconciled:
-  version: 0.9.0.dev202612210135
-  at:      2026-12-21
+  version: 0.9.0
+  at:      2027-01-02
   skills:
     activity-sweep:             sha256:a39919af92a37e2d
     announce-draft:             sha256:edffafcd9d9948ab
@@ -20,12 +20,13 @@ reconciled:
     audit-finding-fix:          sha256:a31ea1f8e96846eb
     audit-report:               sha256:5c22d1c50e86fb56
     backlog-stats:              sha256:0f124437a9fa54f9
+    backport-sync:              sha256:df7a513155e0820a
     code-review:                sha256:0411b3fbfc2061d9
     deduplicate:                sha256:5fd4724d8b575f41
     fix-workflow:               sha256:cdd7487f53514882
     good-first-issue-author:    sha256:ac2d0fda09c67231
     good-first-issue-sweep:     sha256:aa2a37038ff2896f
-    hardening-apply:            sha256:4c4896514cf0c75b
+    hardening-apply:            sha256:49e614f366f83339
     identity-map:               sha256:93424eb4b7ef4f94
     isolated-setup-install:     sha256:d7446af2e74dfbd7
     issue-fix:                  sha256:f6bd0a2b735cdb67
@@ -53,6 +54,6 @@ reconciled:
     thread-mentor:              sha256:bdf8343d503d01ef
     triage:                     sha256:fb90bdc45aec5f8a
     verify-rc:                  sha256:549dee401dd1daef
-    vote-draft:                 sha256:8b482c33fe48c4c6
+    vote-draft:                 sha256:2865216f80556d20
     vote-tally:                 sha256:aacdc361c89f7290
     welcome:                    sha256:a61c6575d69da08a
